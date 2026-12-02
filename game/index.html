@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Reef Rush — built from one prompt</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; background: #06283d; overflow: hidden; }
+  body { font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: 100vw; height: 100vh; margin: 0 auto; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 18px; color: #fff; pointer-events: none;
+    text-shadow: 0 2px 6px rgba(0,0,0,.55); font-weight: 700;
+  }
+  .hud .score { font-size: 30px; }
+  .hud .score small { display: block; font-size: 12px; letter-spacing: 2px; opacity: .85; }
+  .hud .time { font-size: 30px; }
+  .hud .time small { display: block; font-size: 12px; letter-spacing: 2px; opacity: .85; text-align: right; }
+  .hearts { position: absolute; top: 76px; left: 18px; font-size: 24px; letter-spacing: 4px; pointer-events: none; }
+  .combo {
+    position: absolute; top: 76px; right: 18px; color: #ffd94d; font-weight: 800;
+    font-size: 20px; text-shadow: 0 2px 6px rgba(0,0,0,.6); pointer-events: none;
+  }
+  .panel {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    color: #fff; padding: 24px;
+    background: linear-gradient(180deg, rgba(3,32,52,.25) 0%, rgba(3,32,52,.72) 100%);
+  }
+  .panel h1 { font-size: 54px; letter-spacing: 1px; margin-bottom: 6px; text-shadow: 0 4px 18px rgba(0,0,0,.5); }
+  .panel h1 .reef { color: #4de3ff; }
+  .panel p { font-size: 18px; line-height: 1.5; opacity: .95; max-width: 420px; }
+  .panel .prompt {
+    margin: 18px 0 6px; padding: 12px 16px; border-radius: 14px;
+    background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.25);
+    font-size: 15px; line-height: 1.45; text-align: left;
+  }
+  .panel .prompt b { color: #ffd94d; }
+  .panel button {
+    margin-top: 22px; padding: 14px 34px; font-size: 20px; font-weight: 800;
+    color: #06283d; background: #ffd94d; border: 0; border-radius: 999px; cursor: pointer;
+    box-shadow: 0 6px 0 #c79a12, 0 10px 24px rgba(0,0,0,.35);
+  }
+  .panel button:active { transform: translateY(3px); box-shadow: 0 3px 0 #c79a12; }
+  .panel .final { font-size: 64px; font-weight: 800; color: #ffd94d; }
+  .hidden { display: none !important; }
+  .hint { position: absolute; bottom: 14px; left: 0; right: 0; text-align: center; color: rgba(255,255,255,.75); font-size: 13px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1080" height="1920"></canvas>
+  <div class="hud">
+    <div class="score"><small>SCORE</small><span id="score">0</span></div>
+    <div class="time"><small>TIME</small><span id="time">60</span></div>
+  </div>
+  <div class="hearts" id="hearts">❤️❤️❤️</div>
+  <div class="combo hidden" id="combo"></div>
+
+  <div class="panel" id="startPanel">
+    <h1>🪸 <span class="reef">REEF</span> RUSH</h1>
+    <p>One prompt. One game. Sixty seconds on the reef.</p>
+    <div class="prompt">“Build a tiny browser game: steer a diver through a coral reef, <b>collect pearls</b>, <b>dodge jellyfish</b>, 60 seconds on the clock — combos for streaks.”</div>
+    <p>Arrow keys / WASD or drag to swim.</p>
+    <button id="startBtn">▶&nbsp; DIVE IN</button>
+  </div>
+
+  <div class="panel hidden" id="overPanel">
+    <h1>TIME'S UP!</h1>
+    <div class="final" id="finalScore">0</div>
+    <p id="finalLine">Pearls collected: 0</p>
+    <button id="againBtn">↻&nbsp; PLAY AGAIN</button>
+  </div>
+
+  <div class="hint" id="hint">← ↑ ↓ → or drag to swim &nbsp;•&nbsp; pearls +10 &nbsp;•&nbsp; jellyfish −1 ❤️</div>
+</div>
+
+<script src="logic.js"></script>
+<script>
+(function () {
+  var R = window.ReefRush;
+  var params = new URLSearchParams(location.search);
+  var AUTO = params.get('auto') === '1';
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  ctx.scale(2, 2); // 1080x1920 backing store over a 540x960 world
+  var state = R.createState();
+  var running = false;
+  var last = 0;
+  var keys = {};
+  var pointer = null;
+
+  var scoreEl = document.getElementById('score');
+  var timeEl = document.getElementById('time');
+  var heartsEl = document.getElementById('hearts');
+  var comboEl = document.getElementById('combo');
+  var startPanel = document.getElementById('startPanel');
+  var overPanel = document.getElementById('overPanel');
+  var finalScoreEl = document.getElementById('finalScore');
+  var finalLineEl = document.getElementById('finalLine');
+
+  // --- background: painted once to an offscreen canvas ---
+  var bg = document.createElement('canvas');
+  bg.width = R.WORLD_W; bg.height = R.WORLD_H;
+  (function paintBg() {
+    var b = bg.getContext('2d');
+    var g = b.createLinearGradient(0, 0, 0, R.WORLD_H);
+    g.addColorStop(0, '#0a5d8a');
+    g.addColorStop(0.55, '#0a4a72');
+    g.addColorStop(1, '#06283d');
+    b.fillStyle = g; b.fillRect(0, 0, R.WORLD_W, R.WORLD_H);
+    // light rays
+    b.save(); b.globalAlpha = 0.10; b.fillStyle = '#bfefff';
+    for (var i = 0; i < 5; i++) {
+      var x = 40 + i * 110;
+      b.beginPath(); b.moveTo(x, 0); b.lineTo(x + 70, 0);
+      b.lineTo(x + 190, R.WORLD_H); b.lineTo(x + 40, R.WORLD_H); b.closePath(); b.fill();
+    }
+    b.restore();
+    // sand
+    b.fillStyle = '#e8d29a';
+    b.beginPath(); b.moveTo(0, R.WORLD_H - 46);
+    b.quadraticCurveTo(140, R.WORLD_H - 84, 280, R.WORLD_H - 52);
+    b.quadraticCurveTo(420, R.WORLD_H - 22, R.WORLD_W, R.WORLD_H - 58);
+    b.lineTo(R.WORLD_W, R.WORLD_H); b.lineTo(0, R.WORLD_H); b.closePath(); b.fill();
+    // corals (deterministic shapes)
+    var corals = [
+      { x: 52, h: 120, c: '#ff7a9e' }, { x: 96, h: 84, c: '#ff9e6e' },
+      { x: 470, h: 132, c: '#c77dff' }, { x: 512, h: 88, c: '#ff7a9e' },
+      { x: 180, h: 62, c: '#7dffb2' }, { x: 360, h: 70, c: '#7dffb2' },
+    ];
+    corals.forEach(function (c) {
+      b.fillStyle = c.c;
+      b.beginPath();
+      b.moveTo(c.x - 22, R.WORLD_H - 30);
+      b.quadraticCurveTo(c.x - 26, R.WORLD_H - 30 - c.h, c.x, R.WORLD_H - 30 - c.h - 18);
+      b.quadraticCurveTo(c.x + 26, R.WORLD_H - 30 - c.h, c.x + 22, R.WORLD_H - 30);
+      b.closePath(); b.fill();
+      b.fillStyle = 'rgba(255,255,255,.25)';
+      b.beginPath(); b.arc(c.x - 8, R.WORLD_H - 30 - c.h * 0.55, 5, 0, 7); b.fill();
+      b.beginPath(); b.arc(c.x + 9, R.WORLD_H - 30 - c.h * 0.75, 4, 0, 7); b.fill();
+    });
+    // bubbles
+    b.fillStyle = 'rgba(255,255,255,.35)';
+    [[90, 300, 7], [210, 520, 5], [330, 240, 8], [430, 620, 6], [150, 760, 5], [480, 180, 6]].forEach(function (p) {
+      b.beginPath(); b.arc(p[0], p[1], p[2], 0, 7); b.fill();
+    });
+  })();
+
+  function drawPearl(x, y, r, t) {
+    var g = ctx.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.6, '#ffd9f2');
+    g.addColorStop(1, '#e08bc0');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.9)';
+    ctx.beginPath(); ctx.arc(x - r * 0.35, y - r * 0.4, r * 0.22, 0, 7); ctx.fill();
+  }
+
+  function drawJelly(x, y, r, phase) {
+    var sq = Math.sin(phase * 2) * 0.12;
+    ctx.fillStyle = 'rgba(216,141,255,.92)';
+    ctx.beginPath();
+    ctx.arc(x, y, r * (1 + sq), Math.PI, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(216,141,255,.85)';
+    ctx.lineWidth = 3;
+    for (var i = -2; i <= 2; i++) {
+      var tx = x + i * r * 0.32;
+      var sway = Math.sin(phase + i) * 6;
+      ctx.beginPath(); ctx.moveTo(tx, y + 2);
+      ctx.quadraticCurveTo(tx + sway, y + r * 0.9, tx + sway * 1.6, y + r * 1.35);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#2b0a3d';
+    ctx.beginPath(); ctx.arc(x - r * 0.32, y - r * 0.28, 3, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + r * 0.32, y - r * 0.28, 3, 0, 7); ctx.fill();
+  }
+
+  function drawDiver(d, t, invuln) {
+    ctx.save();
+    if (invuln > 0 && Math.floor(t * 12) % 2 === 0) ctx.globalAlpha = 0.35;
+    ctx.translate(d.x, d.y);
+    // flippers
+    ctx.fillStyle = '#ffb703';
+    ctx.beginPath(); ctx.ellipse(-14, 20, 10, 16, 0.5, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(14, 20, 10, 16, -0.5, 0, 7); ctx.fill();
+    // tank
+    ctx.fillStyle = '#8d99ae';
+    ctx.fillRect(-19, -14, 10, 30);
+    ctx.fillStyle = '#ffb703';
+    ctx.fillRect(-19, -14, 10, 6);
+    // body (wetsuit)
+    ctx.fillStyle = '#14213d';
+    ctx.beginPath(); ctx.ellipse(0, 0, 17, 24, 0, 0, 7); ctx.fill();
+    // head + mask
+    ctx.fillStyle = '#f1c27d';
+    ctx.beginPath(); ctx.arc(0, -30, 13, 0, 7); ctx.fill();
+    ctx.fillStyle = '#219ebc';
+    ctx.fillRect(-13, -34, 26, 9);
+    ctx.fillStyle = '#caf0f8';
+    ctx.fillRect(-9, -33, 18, 5);
+    // bubbles from regulator
+    ctx.fillStyle = 'rgba(255,255,255,.6)';
+    var b = (t * 2) % 1;
+    ctx.beginPath(); ctx.arc(6, -46 - b * 26, 3 + b * 2, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.drawImage(bg, 0, 0);
+    var t = state.t;
+    for (var i = 0; i < state.items.length; i++) {
+      var it = state.items[i];
+      if (it.kind === 'pearl') drawPearl(it.x, it.y, it.r, t);
+      else drawJelly(it.x, it.y, it.r, it.phase);
+    }
+    drawDiver(state.diver, t, state.invuln);
+    scoreEl.textContent = state.score;
+    timeEl.textContent = Math.ceil(state.timeLeft);
+    heartsEl.textContent = '❤️'.repeat(state.lives) + '🖤'.repeat(Math.max(0, 3 - state.lives));
+    if (state.combo > 1) {
+      comboEl.classList.remove('hidden');
+      comboEl.textContent = '🔥 x' + state.combo + ' COMBO';
+    } else {
+      comboEl.classList.add('hidden');
+    }
+  }
+
+  function inputVector() {
+    var dx = 0, dy = 0;
+    if (keys['arrowleft'] || keys['a']) dx -= 1;
+    if (keys['arrowright'] || keys['d']) dx += 1;
+    if (keys['arrowup'] || keys['w']) dy -= 1;
+    if (keys['arrowdown'] || keys['s']) dy += 1;
+    if (pointer) {
+      var rect = canvas.getBoundingClientRect();
+      var px = (pointer.x - rect.left) * (R.WORLD_W / rect.width);
+      var py = (pointer.y - rect.top) * (R.WORLD_H / rect.height);
+      dx = R.clamp((px - state.diver.x) / 50, -1, 1);
+      dy = R.clamp((py - state.diver.y) / 50, -1, 1);
+    }
+    return { dx: dx, dy: dy };
+  }
+
+  function frame(ts) {
+    if (!running || window.__reefManual) { running = false; return; }
+    var dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+    last = ts;
+    var input = AUTO ? R.autopilot(state) : inputVector();
+    R.update(state, dt, input);
+    render();
+    if (state.over) {
+      running = false;
+      finalScoreEl.textContent = state.score;
+      finalLineEl.textContent = 'Pearls collected: ' + state.pearlsCollected +
+        '  •  Jellyfish hits: ' + state.jelliesHit +
+        (state.won ? '  •  You survived the reef!' : '  •  The reef got you!');
+      overPanel.classList.remove('hidden');
+      return;
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function start() {
+    state = R.createState();
+    startPanel.classList.add('hidden');
+    overPanel.classList.add('hidden');
+    running = true;
+    last = performance.now();
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  document.getElementById('startBtn').addEventListener('click', start);
+  document.getElementById('againBtn').addEventListener('click', start);
+  window.addEventListener('keydown', function (e) {
+    keys[e.key.toLowerCase()] = true;
+    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].indexOf(e.key.toLowerCase()) >= 0) e.preventDefault();
+    if (e.key === ' ' && !running && startPanel.classList.contains('hidden') === false) start();
+  });
+  window.addEventListener('keyup', function (e) { keys[e.key.toLowerCase()] = false; });
+  canvas.addEventListener('pointerdown', function (e) { pointer = { x: e.clientX, y: e.clientY }; });
+  window.addEventListener('pointermove', function (e) { if (pointer) pointer = { x: e.clientX, y: e.clientY }; });
+  window.addEventListener('pointerup', function () { pointer = null; });
+
+  render();
+  if (AUTO) start(); // recording / demo mode: jump straight in
+
+  // Recording hook: lets a CDP driver advance the game one fixed step at a
+  // time and screenshot each frame (headless Chrome throttles rAF to ~1fps,
+  // so frame-by-frame stepping is the only way to get smooth footage).
+  // Setting window.__reefManual stops the rAF loop; __reef.step(dt) runs
+  // exactly one update + render. Real players are unaffected.
+  window.__reef = {
+    step: function (dt) {
+      var input = AUTO ? R.autopilot(state) : inputVector();
+      R.update(state, dt, input);
+      render();
+      return { score: state.score, timeLeft: state.timeLeft, over: state.over };
+    },
+    state: function () {
+      return { score: state.score, time: Math.ceil(state.timeLeft), lives: state.lives, over: state.over };
+    },
+  };
+})();
+</script>
+</body>
+</html>
